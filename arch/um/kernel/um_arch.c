@@ -22,10 +22,8 @@
 #include <linux/smp-internal.h>
 
 #include <asm/processor.h>
-#include <asm/cpufeature.h>
 #include <asm/sections.h>
 #include <asm/setup.h>
-#include <asm/text-patching.h>
 #include <as-layout.h>
 #include <arch.h>
 #include <init.h>
@@ -64,7 +62,7 @@ static void __init add_arg(char *arg)
 struct cpuinfo_um boot_cpu_data = {
 	.loops_per_jiffy	= 0,
 	.cache_alignment	= L1_CACHE_BYTES,
-	.x86_capability		= { 0 }
+	CPUINFO_UM_ARCH_INIT
 };
 
 EXPORT_SYMBOL(boot_cpu_data);
@@ -88,12 +86,7 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 	seq_printf(m, "model name\t: UML\n");
 	seq_printf(m, "mode\t\t: skas\n");
 	seq_printf(m, "host\t\t: %s\n", host_info);
-	seq_printf(m, "fpu\t\t: %s\n", str_yes_no(cpu_has(&boot_cpu_data, X86_FEATURE_FPU)));
-	seq_printf(m, "flags\t\t:");
-	for (i = 0; i < 32*NCAPINTS; i++)
-		if (cpu_has(&boot_cpu_data, i) && (x86_cap_flags[i] != NULL))
-			seq_printf(m, " %s", x86_cap_flags[i]);
-	seq_printf(m, "\n");
+	arch_cpuinfo_show_extra(m);
 	seq_printf(m, "cache_alignment\t: %d\n", boot_cpu_data.cache_alignment);
 	seq_printf(m, "bogomips\t: %lu.%02lu\n",
 		   loops_per_jiffy/(500000/HZ),
@@ -269,91 +262,6 @@ unsigned long brk_start;
 
 #define MIN_VMALLOC (32 * 1024 * 1024)
 
-static u64 __init read_xcr0(void)
-{
-	u32 a, b, c, d;
-
-	asm volatile("cpuid"
-		     : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-		     : "a"(0), "c"(0));
-	if (a >= 1) { /* max_leaf >= 1 */
-		asm volatile("cpuid"
-			     : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-			     : "a"(1), "c"(0));
-		if (c & (1 << 27)) { /* XSAVE enabled by OS */
-			asm volatile("xgetbv" : "=d"(d), "=a"(a) : "c"(0));
-			return ((u64)d << 32) | a;
-		}
-	}
-	return 0;
-}
-
-static void __init validate_and_set_cpu_cap(int cap, u64 xcr0)
-{
-	/*
-	 * Check for missing xstate features right away, so that there's no
-	 * perceived need for all optimized code in the kernel to do so.
-	 */
-	switch (cap) {
-	case X86_FEATURE_AVX:
-	case X86_FEATURE_AVX2:
-	case X86_FEATURE_AVX_VNNI:
-	case X86_FEATURE_FMA:
-	case X86_FEATURE_VAES:
-	case X86_FEATURE_VPCLMULQDQ:
-		if ((xcr0 & 0x7) != 0x7) {
-			static bool warned;
-
-			if (!warned) {
-				os_warn("Disabling AVX support due to missing xstate features\n");
-				warned = true;
-			}
-			return;
-		}
-		break;
-	case X86_FEATURE_AVX512F:
-	case X86_FEATURE_AVX512BW:
-	case X86_FEATURE_AVX512CD:
-	case X86_FEATURE_AVX512DQ:
-	case X86_FEATURE_AVX512ER:
-	case X86_FEATURE_AVX512IFMA:
-	case X86_FEATURE_AVX512PF:
-	case X86_FEATURE_AVX512VBMI:
-	case X86_FEATURE_AVX512VL:
-	case X86_FEATURE_AVX512_4FMAPS:
-	case X86_FEATURE_AVX512_4VNNIW:
-	case X86_FEATURE_AVX512_BF16:
-	case X86_FEATURE_AVX512_BITALG:
-	case X86_FEATURE_AVX512_FP16:
-	case X86_FEATURE_AVX512_VBMI2:
-	case X86_FEATURE_AVX512_VNNI:
-	case X86_FEATURE_AVX512_VP2INTERSECT:
-	case X86_FEATURE_AVX512_VPOPCNTDQ:
-		if ((xcr0 & 0xe7) != 0xe7) {
-			static bool warned;
-
-			if (!warned) {
-				os_warn("Disabling AVX-512 support due to missing xstate features\n");
-				warned = true;
-			}
-			return;
-		}
-		break;
-	}
-	set_cpu_cap(&boot_cpu_data, cap);
-}
-
-static void __init parse_host_cpu_flags(char *line)
-{
-	u64 xcr0 = read_xcr0();
-	int i;
-
-	for (i = 0; i < 32*NCAPINTS; i++) {
-		if ((x86_cap_flags[i] != NULL) && strstr(line, x86_cap_flags[i]))
-			validate_and_set_cpu_cap(i, xcr0);
-	}
-}
-
 static void __init parse_cache_line(char *line)
 {
 	long res;
@@ -426,7 +334,7 @@ void __init linux_main(int argc, char **argv, char **envp)
 	/* OS sanity checks that need to happen before the kernel runs */
 	os_early_checks();
 
-	get_host_cpu_features(parse_host_cpu_flags, parse_cache_line);
+	get_host_cpu_features(arch_parse_cpu_flags, parse_cache_line);
 
 	brk_start = (unsigned long) sbrk(0);
 
@@ -509,48 +417,6 @@ void __init arch_cpu_finalize_init(void)
 {
 	arch_check_bugs();
 	os_check_bugs();
-}
-
-void apply_seal_endbr(s32 *start, s32 *end)
-{
-}
-
-void apply_retpolines(s32 *start, s32 *end)
-{
-}
-
-void apply_returns(s32 *start, s32 *end)
-{
-}
-
-void apply_fineibt(s32 *start_retpoline, s32 *end_retpoline,
-		   s32 *start_cfi, s32 *end_cfi)
-{
-}
-
-void apply_alternatives(struct alt_instr *start, struct alt_instr *end)
-{
-}
-
-void *text_poke(void *addr, const void *opcode, size_t len)
-{
-	/*
-	 * In UML, the only reference to this function is in
-	 * apply_relocate_add(), which shouldn't ever actually call this
-	 * because UML doesn't have live patching.
-	 */
-	WARN_ON(1);
-
-	return memcpy(addr, opcode, len);
-}
-
-void *text_poke_copy(void *addr, const void *opcode, size_t len)
-{
-	return text_poke(addr, opcode, len);
-}
-
-void smp_text_poke_sync_each_cpu(void)
-{
 }
 
 void uml_pm_wake(void)
